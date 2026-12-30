@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home - Nyambunwa Academy</title>
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-database.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="shell"></div>
+
+<main class="page">
+  <section class="hero">
+    <h1 id="welcome">Welcome</h1>
+    <p id="today"></p>
+    <span class="badge" id="roleBadge"></span>
+  </section>
+
+  <section class="stats" id="stats"></section>
+
+  <div id="stockNotice"></div>
+  <div id="transportNotice"></div>
+
+  <section class="card" id="feeCard" hidden></section>
+
+  <div class="two-col">
+    <section class="card">
+      <h2>Set-up checklist</h2>
+      <ol class="steps" id="steps"></ol>
+    </section>
+    <section class="card">
+      <h2>Students in each class</h2>
+      <div id="bars"><p class="muted">Loading...</p></div>
+    </section>
+  </div>
+
+  <h2 class="section-title">Modules</h2>
+  <div class="modules" id="modules"></div>
+
+  <h2 class="section-title">Your access</h2>
+  <section class="card" id="accessCard"></section>
+</main>
+
+<div id="footer"></div>
+
+<script src="app.js"></script>
+<script>
+(function () {
+  const session = App.init("index");
+  if (!session) return;
+  const { db, esc, icon } = App;
+  const $ = id => document.getElementById(id);
+
+  // Greeting
+  const h = new Date().getHours();
+  const part = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+  const name = (session.name || session.user).split(" ")[0].replace(/^./, c => c.toUpperCase());
+  $("roleBadge").textContent = App.roleLabel(session.role);
+  $("welcome").textContent = part + ", " + name;
+  $("today").textContent = new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+  // Module cards: only the modules this role may open
+  $("modules").innerHTML = App.MODULES
+    .filter(App.canAccess)
+    .map(m => `<a class="module-card" href="${m.href}">
+        <div class="m-ico">${icon(m.icon, 26)}</div>
+        <h3>${esc(m.label)}</h3>
+        <p>${esc(m.desc)}</p>
+      </a>`).join("");
+
+  // Stores: warn about items that are low or out of stock (only for roles that can see the store)
+  if (App.can("inventory.view")) {
+    Promise.all([db.ref("inventoryItems").once("value"), db.ref("inventoryMovements").once("value")]).then(([it, mv]) => {
+      const onHand = {};
+      it.forEach(i => { onHand[i.key] = 0; });
+      mv.forEach(m => { const v = m.val(); if (v && onHand[v.itemID] !== undefined) onHand[v.itemID] += Number(v.qty) || 0; });
+      let low = 0, out = 0;
+      it.forEach(i => {
+        const q = Math.round(onHand[i.key] * 100) / 100, re = Number(i.val().reorderLevel) || 0;
+        if (q <= 0) out++; else if (re > 0 && q <= re) low++;
+      });
+      if (low || out) {
+        const parts = [];
+        if (out) parts.push(App.plural(out, "item") + (out === 1 ? " is" : " are") + " out of stock");
+        if (low) parts.push(App.plural(low, "item") + (low === 1 ? " is" : " are") + " running low");
+        $("stockNotice").innerHTML = '<div class="notice warn"><strong>Stores:</strong> ' + esc(parts.join(" and ")) + '. <a href="inventory.html">Open Stores &amp; Inventory</a></div>';
+      }
+    }).catch(() => {});
+  }
+
+  // Transport: vehicle paperwork that has expired or is about to
+  if (App.can("transport.view")) {
+    db.ref("transportVehicles").once("value").then(snap => {
+      const today = App.todayISO(), bad = [], soon = [];
+      snap.forEach(c => {
+        const v = c.val() || {};
+        [["insurance", v.insuranceExpiry], ["inspection", v.inspectionExpiry]].forEach(([what, iso]) => {
+          if (!iso) return;
+          const days = Math.round((new Date(iso + "T00:00:00") - new Date(today + "T00:00:00")) / 86400000);
+          if (days < 0) bad.push(v.reg + " " + what); else if (days <= 30) soon.push(v.reg + " " + what);
+        });
+      });
+      if (bad.length || soon.length) {
+        const parts = [];
+        if (bad.length) parts.push("expired: " + bad.join(", "));
+        if (soon.length) parts.push("due within 30 days: " + soon.join(", "));
+        $("transportNotice").innerHTML = '<div class="notice warn"><strong>Transport paperwork,</strong> ' + esc(parts.join("; ")) + '. <a href="transport.html#vehicles">Open Transport</a></div>';
+      }
+    }).catch(() => {});
+  }
+
+  // What this role can do
+  (function () {
+    const rows = App.PERM_LIST.map(g => {
+      const ok = g.rows.filter(r => App.can(r[1])).map(r => r[0]);
+      return ok.length ? `<li><b>${esc(g.group)}</b><small>${ok.map(esc).join(", ")}</small></li>` : "";
+    }).join("");
+    $("accessCard").innerHTML = `<p style="margin-bottom:12px;color:var(--muted)"><strong style="color:var(--b900)">${esc(App.roleLabel(session.role))}.</strong> ${esc(App.ROLES[session.role].blurb)}</p>
+      <ul class="mini-list">${rows}</ul>`;
+  })();
+
+  // Live figures
+  Promise.all(["students", "teachers", "classes", "results", "feeStructures", "payments"].map(n => db.ref(n).once("value")))
+    .then(([st, te, cl, re, fs, pa]) => {
+      const counts = { students: st.numChildren(), teachers: te.numChildren(), classes: cl.numChildren(), results: re.numChildren() };
+
+      const stat = (href, ico, n, label) =>
+        `<a class="card stat" href="${href}"><div class="stat-ico">${icon(ico, 24)}</div><div><b>${n}</b><span>${label}</span></div></a>`;
+      $("stats").innerHTML =
+        stat("students.html", "students", counts.students, counts.students === 1 ? "Student" : "Students") +
+        stat("staff.html", "staff", counts.teachers, counts.teachers === 1 ? "Teacher" : "Teachers") +
+        stat("classes.html", "classes", counts.classes, counts.classes === 1 ? "Class" : "Classes") +
+        stat("exams.html", "exams", counts.results, counts.results === 1 ? "Result recorded" : "Results recorded");
+
+      // Fees for the current term, from the Finance module
+      const term = App.currentTerm(), year = new Date().getFullYear();
+      const structures = App.toList(fs), pays = App.toList(pa), studs = App.toList(st);
+      let expected = 0, owed = 0;
+      studs.forEach(s => { const c = App.Fees.calc(s, term, year, structures, pays); expected += c.billed; if (c.balance > 0) owed += c.balance; });
+      const cash = pays.filter(p => Number(p.term) === term && Number(p.year) === year && p.method !== App.Fees.WAIVER).reduce((a, p) => a + Number(p.amount), 0);
+      const rate = expected ? Math.min(100, Math.round((expected - owed) / expected * 100)) : 0;
+      if (expected && App.can("finance.access")) {
+        $("feeCard").hidden = false;
+        $("feeCard").innerHTML = `<div class="fin-hero">
+          <div class="ring" style="--p:${rate}"><div class="ring-in"><b>${rate}%</b><span>settled</span></div></div>
+          <div class="fin-hero-text">
+            <h2>Fees for Term ${term}, ${year}</h2>
+            <div class="legend">
+              <div><i style="background:var(--b600)"></i>Collected<b>${esc(App.moneyShort(cash))}</b></div>
+              <div><i style="background:var(--danger)"></i>Outstanding<b>${esc(App.moneyShort(owed))}</b></div>
+              <div><i style="background:var(--b200)"></i>Expected<b>${esc(App.moneyShort(expected))}</b></div>
+            </div>
+          </div>
+          <a class="btn primary" href="finance.html">Open finance</a>
+        </div>`;
+      }
+
+      // Checklist
+      const allSteps = [
+        { done: counts.classes > 0,  title: "Create classes and subjects", sub: "Everything else depends on these.", href: "classes.html" },
+        { done: counts.students > 0, title: "Admit students", sub: "Add each student to a class.", href: "students.html" },
+        { done: counts.teachers > 0, title: "Add teachers", sub: "Assign their classes and subjects.", href: "staff.html" },
+        { done: structures.length > 0, title: "Set the fee structure", sub: "Fees per class for each term.", href: "finance.html#fees", perm: "finance.access" },
+        { done: counts.results > 0,  title: "Record exam marks", sub: "Enter a whole class at once.", href: "exams.html" }
+      ];
+      const steps = allSteps.filter(x => !x.perm || App.can(x.perm));
+      const nextIdx = steps.findIndex(s => !s.done);
+      $("steps").innerHTML = steps.map((s, i) =>
+        `<li class="${s.done ? "done" : i === nextIdx ? "next" : ""}">
+           <span class="n">${s.done ? icon("check", 15) : i + 1}</span>
+           <div><b>${s.title}</b><small>${s.sub}</small></div>
+           ${s.done ? "" : `<a class="btn sm ${i === nextIdx ? "primary" : "ghost"}" href="${s.href}">Open</a>`}
+         </li>`).join("");
+
+      // Students per class
+      const per = {};
+      cl.forEach(c => { per[c.val().name] = 0; });
+      st.forEach(s => {
+        const c = s.val().class || "Unassigned";
+        per[c] = (per[c] || 0) + 1;
+      });
+      const names = Object.keys(per).sort(App.cmp);
+      if (!names.length) {
+        $("bars").innerHTML = '<p class="muted">No classes yet. <a href="classes.html">Create the first class</a>.</p>';
+      } else {
+        const max = Math.max.apply(null, names.map(n => per[n])) || 1;
+        $("bars").innerHTML = names.map(n =>
+          `<div class="bar-row"><span>${esc(n)}</span>
+             <div class="track"><div class="fill" style="width:${(per[n] / max) * 100}%"></div></div>
+             <b>${per[n]}</b></div>`).join("");
+      }
+    })
+    .catch(() => {
+      App.toast("Could not load the figures. Check your connection.", "error");
+      $("bars").innerHTML = '<p class="muted">Unavailable right now.</p>';
+    });
+})();
+</script>
+</body>
+</html>

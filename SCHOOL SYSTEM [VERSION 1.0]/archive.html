@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archive Centre - Nyambunwa Academy</title>
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-database.js"></script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="shell"></div>
+<main class="page">
+  <div class="page-head"><div><h1>Archive Centre</h1><p class="sub">Move old records into files, and open them again when needed.</p></div></div>
+
+  <section class="card stack">
+    <h2>Open archive files</h2>
+    <p class="muted">Choose one or more CSV files. Their records are not saved to the database.</p>
+    <input type="file" id="files" accept=".csv,text/csv" multiple>
+    <div id="loaded"></div>
+    <div id="openBar" class="stack" hidden>
+      <select id="mode"><option value="only">Show archived records only</option><option value="both">Show them together with live records</option></select>
+      <div><button class="btn primary" id="openBtn">Show in the modules</button>
+      <button class="btn ghost" id="restoreBtn" hidden>Restore to database</button></div>
+    </div>
+  </section>
+
+  <section class="card stack" id="makeCard">
+    <h2>Archive old records</h2>
+    <div class="field"><label for="cutoff">Records dated before</label><input type="date" id="cutoff"></div>
+    <div><button class="btn ghost" id="findBtn">Find old records</button></div>
+    <div id="offer" class="stack"></div>
+  </section>
+
+  <section class="card"><h2>Archive register</h2><div id="register" class="table-wrap"></div></section>
+</main>
+<div id="footer"></div>
+<script src="app.js"></script>
+<script>
+(function () {
+  if (!App.init("archive")) return;
+  const { rawDb: db, esc, toast, toList, Fees, Transport, View, plural, money } = App;
+  const $ = id => document.getElementById(id);
+  const TYPES = { results: "Exam results", payments: "Fee payments", feeStructures: "Past fee charges", expenses: "Expenses",
+    transportPayments: "Transport payments", transportRiders: "Past transport charges", transportCosts: "Vehicle costs", inventoryMovements: "Stock movements", activityLogs: "Activity log entries" };
+  
+  // CSV keeps text readable; anything that could be mistaken for a number, list or formula is quoted so it restores exactly
+  const isJSON = s => { try { JSON.parse(s); return true; } catch (e) { return false; } };
+  const enc = v => v === undefined ? "" : typeof v !== "string" || !v || /^[=+\-@"]/.test(v) || isJSON(v) ? JSON.stringify(v) : v;
+  const dec = s => isJSON(s) ? JSON.parse(s) : s;
+  const cell = s => /[",;\t\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  function toCSV(file) {
+    const rows = [], cols = new Set();
+    Object.keys(file.data).forEach(n => Object.keys(file.data[n]).forEach(k => { rows.push([n, k, file.data[n][k]]); Object.keys(file.data[n][k]).forEach(c => cols.add(c)); }));
+    const head = ["Archive", "Before", "Type", "Key"].concat(Array.from(cols));
+    return [head].concat(rows.map(([n, k, r]) => [file.id, file.cutoff, n, k].concat(head.slice(4).map(c => enc(r[c]))))).map(r => r.map(cell).join(",")).join("\r\n");
+  }
+  const sha = async t => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t))), b => b.toString(16).padStart(2, "0")).join("");
+  let files = [], D = null, pending = null;
+
+  const termsOf = r => {
+    const out = [], last = Number((r.endDate || App.todayISO()).slice(0, 4));
+    for (let y = Number((r.startDate || r.endDate || App.todayISO()).slice(0, 4)); y <= last; y++)
+      [1, 2, 3].forEach(t => { if (Transport.involved(r, t, y)) out.push([t, y]); });
+    return out;
+  };
+
+  async function readAll() {
+    const names = Object.keys(TYPES).concat("students");  // students: read for balance checks only, never exported
+    const snaps = await Promise.all(names.map(n => db.ref(n).once("value")));
+    D = {};
+    names.forEach((n, i) => D[n] = snaps[i].val() || {});
+  }
+
+  // Works out what can safely leave the database: anything that still affects a balance stays
+  function plan(cutoff) {
+    const list = n => Object.keys(D[n]).map(k => Object.assign({ key: k }, D[n][k]));
+    const students = list("students"), structures = list("feeStructures"), pays = list("payments"), riders = list("transportRiders"), tpay = list("transportPayments");
+    const out = {}, take = (n, k) => { (out[n] = out[n] || {})[k] = D[n][k]; };
+    const oldTerm = r => r.term && r.year && Fees.termRange(r.term, r.year).end < cutoff;
+    const oldDate = r => r.date && r.date < cutoff;
+    const gone = id => !D.students[id];
+    const settled = (cls, t, y) => students.every(s => s.class !== cls || Math.abs(Fees.calc(s, t, y, structures, pays).balance) < 0.01);
+
+    list("results").forEach(r => { if (oldTerm(r)) take("results", r.key); });
+    structures.forEach(f => { if (oldTerm(f) && settled(f.class, f.term, f.year)) take("feeStructures", f.key); });
+    pays.forEach(p => {
+      if (!oldTerm(p)) return;
+      const s = D.students[p.studentID], f = s && Fees.structureFor(structures, s.class, p.term, p.year);
+      if (!s || (f && out.feeStructures && out.feeStructures[f.key])) take("payments", p.key);
+    });
+    const even = (id, t, y) => Math.abs(Transport.calcStudent(id, riders, t, y, tpay).balance) < 0.01;
+    let ended = riders.filter(r => r.endDate && r.endDate < cutoff && termsOf(r).every(([t, y]) => gone(r.studentID) || even(r.studentID, t, y)));
+    let n;
+    do {
+      n = ended.length;
+      ended = ended.filter(r => termsOf(r).every(([t, y]) => riders.every(o => o.studentID !== r.studentID || !Transport.involved(o, t, y) || ended.includes(o))));
+    } while (n !== ended.length);
+    ended.forEach(r => take("transportRiders", r.key));
+    tpay.forEach(p => {
+      if (oldTerm(p) && (gone(p.studentID) || (even(p.studentID, p.term, p.year) &&
+        riders.every(r => r.studentID !== p.studentID || !Transport.involved(r, p.term, p.year) || ended.includes(r))))) take("transportPayments", p.key);
+    });
+    ["expenses", "transportCosts", "inventoryMovements"].forEach(node => list(node).forEach(r => { if (oldDate(r)) take(node, r.key); }));
+    const ts = new Date(cutoff + "T00:00:00").getTime();
+    list("activityLogs").forEach(r => { if (r.ts < ts) take("activityLogs", r.key); });
+    return out;
+  }
+
+  const count = data => Object.keys(data).map(n => Object.keys(data[n]).length + " " + TYPES[n].toLowerCase()).join(", ");
+
+  /* ----- Offer, save, then remove ----- */
+  const limit = Fees.termRange(App.currentTerm(), new Date().getFullYear()).start;
+  $("cutoff").max = limit;
+  $("cutoff").value = new Date().getFullYear() + "-01-01";
+
+  $("findBtn").onclick = async () => {
+    const cutoff = $("cutoff").value;
+    if (View.info()) return toast("Close the archive view first.", "error");
+    if (!cutoff || cutoff > limit) return toast("The current term cannot be archived.", "error");
+    $("offer").innerHTML = '<p class="muted">Looking...</p>';
+    try { await readAll(); } catch (e) { $("offer").innerHTML = ""; return toast("Could not read the records.", "error"); }
+    const found = plan(cutoff);
+    pending = null;
+    $("offer").innerHTML = Object.keys(TYPES).filter(n => found[n]).map(n =>
+        `<label><input type="checkbox" data-type="${n}" checked> ${TYPES[n]}: <b>${Object.keys(found[n]).length}</b></label>`).join("") +
+      '<p class="hint">Records tied to an unpaid or overpaid balance are held back.</p>' +
+      '<div><button class="btn primary" id="saveBtn">1. Export CSV</button></div><div id="step2"></div>';
+    $("saveBtn").onclick = () => save(cutoff);
+  };
+
+  async function save(cutoff) {
+    const types = Array.from(document.querySelectorAll("[data-type]:checked"), x => x.dataset.type);
+    const all = plan(cutoff), data = {};
+    types.forEach(n => { if (all[n]) data[n] = all[n]; });
+    // Money records and the fees or places they settle must travel together
+    const split = (a, b) => all[a] && all[b] && types.includes(a) !== types.includes(b);
+    if (split("payments", "feeStructures") || split("transportPayments", "transportRiders")) return toast("Tick payments together with their fee structures or transport places.", "error");
+    if (!Object.keys(data).length) return toast("Nothing is selected.", "info");
+    const file = { id: db.ref("meta/archives").push().key, label: "Records before " + App.formatDate(cutoff),
+      cutoff: cutoff, createdAt: Date.now(), createdBy: App.session().user, data: data };
+    file.text = toCSV(file);
+    file.checksum = await sha(file.text);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(["\ufeff" + file.text], { type: "text/csv;charset=utf-8" }));
+    a.download = "archive-before-" + cutoff + "-" + file.id.slice(-5) + ".csv";
+    a.click();
+    pending = file;
+    $("step2").innerHTML = '<div class="notice"><p>2. To prove the file was saved, choose it here. The records are then removed from the database.</p><input type="file" id="verify" accept=".csv"></div>';
+    $("verify").onchange = e => remove(e.target.files[0]);
+  }
+
+  async function remove(f) {
+    if (!f || !pending || View.info()) return;
+    const file = pending;
+    if (await f.text() !== file.text) return toast("That is not the file just downloaded.", "error");
+    await readAll();
+    const now = plan(file.cutoff);
+    const changed = Object.keys(file.data).some(n => Object.keys(file.data[n]).some(k => !now[n] || JSON.stringify(now[n][k]) !== JSON.stringify(file.data[n][k])));
+    if (changed) return toast("Records changed since the download. Find old records again.", "error");
+    if (!await App.confirm("Remove " + esc(count(file.data)) + " from the database? Keep the file safe: it is now the only copy.", { title: "Archive records", danger: true, okText: "Archive" })) return;
+    const ups = {}, stock = {};
+    Object.keys(file.data).forEach(n => Object.keys(file.data[n]).forEach(k => ups[n + "/" + k] = null));
+    // carry stock and average cost forward so store balances do not change
+    Object.values(file.data.inventoryMovements || {}).forEach(m => {
+      const s = stock[m.itemID] = stock[m.itemID] || { itemName: m.itemName, qty: 0, bfCost: 0, bfQty: 0 };
+      s.qty += Number(m.qty) || 0;
+      s.bfCost += m.bfCost || 0; s.bfQty += m.bfQty || 0;
+      if (m.type === "in" && m.qty > 0 && m.unitCost > 0) { s.bfCost += m.qty * m.unitCost; s.bfQty += Number(m.qty); }
+    });
+    const day = new Date(new Date(file.cutoff + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
+    Object.keys(stock).forEach(id => ups["inventoryMovements/" + db.ref("inventoryMovements").push().key] = Object.assign(stock[id],
+      { itemID: id, qty: Math.round(stock[id].qty * 100) / 100, type: "adjust", reason: "Balance brought forward", date: day, voucherNo: "B/F", recordedBy: file.createdBy, createdAt: Date.now(), bfArchive: file.id }));
+    ups["meta/archives/" + file.id] = { label: file.label, createdAt: file.createdAt, createdBy: file.createdBy, contents: count(file.data), checksum: file.checksum, fileName: f.name };
+    try { await db.ref().update(ups); } catch (e) { return toast("Nothing was removed: the database refused the change.", "error"); }
+    App.log("Archive", "Archived records", file.label + ": " + count(file.data));
+    pending = null; $("offer").innerHTML = "";
+    toast("Records archived.", "success");
+  }
+
+  /* ----- Upload, view, restore ----- */
+  $("files").onchange = async e => {
+    for (const f of e.target.files) {
+      try {
+        const text = await f.text(), rows = App.parseCSVText(text), head = rows.shift();
+        if (!head || head.slice(0, 4).join() !== "Archive,Before,Type,Key" || !rows.length) throw new Error();
+        const file = { id: rows[0][0], label: "Records before " + App.formatDate(rows[0][1]), data: {} };
+        rows.forEach(r => {
+          const [id, , n, k] = r;
+          if (id !== file.id || !TYPES[n] || !/^[\w-]+$/.test(k) || !/^[\w-]+$/.test(id)) throw new Error();
+          const rec = (file.data[n] = file.data[n] || {})[k] = {};
+          head.forEach((c, i) => { if (i > 3 && r[i]) rec[c] = dec(r[i]); });
+        });
+        const reg = (await db.ref("meta/archives/" + file.id).once("value")).val();
+        file.verified = !!reg && reg.checksum === await sha(text);
+        if (!files.some(x => x.id === file.id)) files.push(file);
+      } catch (err) { toast(f.name + " is not an archive CSV exported from here.", "error"); }
+    }
+    e.target.value = "";
+    showFiles();
+  };
+  function showFiles() {
+    $("openBar").hidden = !files.length;
+    $("loaded").innerHTML = files.map((f, i) => `<details><summary><b>${esc(f.label)}</b>: ${esc(count(f.data))}${f.verified ? "" : ' <span class="badge red">Changed or unknown file</span>'} <button class="btn sm ghost" data-drop="${i}">Remove</button></summary>` +
+      Object.keys(f.data).map(n => {
+        const rows = Object.values(f.data[n]);
+        return `<h3>${TYPES[n]}</h3><div class="table-wrap" style="max-height:260px;overflow:auto"><table><tbody>` + rows.map(r => "<tr><td>" +
+          esc([r.date || (r.ts && new Date(r.ts).toLocaleDateString()), r.name || r.studentName || r.itemName || r.vehicleReg || r.class, r.subject || r.description || r.action || r.routeName, r.term && "Term " + r.term + " " + r.year, r.score, r.qty, r.amount && money(r.amount)].filter(x => x != null && x !== "").join(" | ")) + "</td></tr>").join("") +
+          "</tbody></table></div>";
+      }).join("") + "</details>").join("");
+  }
+  $("loaded").onclick = e => { const b = e.target.closest("[data-drop]"); if (b) { e.preventDefault(); files.splice(b.dataset.drop, 1); showFiles(); } };
+  $("openBtn").onclick = async () => {
+    try { await View.open(files, $("mode").value); } catch (e) { return toast("This browser could not hold the files.", "error"); }
+    App.log("Archive", "Opened archive", plural(files.length, "file"));
+    location.href = "index.html";
+  };
+  $("restoreBtn").hidden = !App.can("import.csv");
+  $("restoreBtn").onclick = async () => {
+    if (!App.requireCan("import.csv") || View.info()) return;
+    if (files.some(f => !f.verified)) return toast("Only unaltered exports can be restored. Remove the marked files.", "error");
+    if (!await App.confirm("Put the records in these " + plural(files.length, "file") + " back into the database?", { title: "Restore" })) return;
+    await readAll();
+    const ups = {}, moves = D.inventoryMovements;
+    files.forEach(f => {
+      Object.keys(f.data).forEach(n => Object.keys(f.data[n]).forEach(k => { if (!D[n][k]) ups[n + "/" + k] = f.data[n][k]; }));
+      Object.keys(moves).forEach(k => { if (moves[k].bfArchive === f.id) ups["inventoryMovements/" + k] = null; });
+      ups["meta/archives/" + f.id + "/restoredAt"] = Date.now();
+    });
+    // a brought-forward line from an earlier archive must not come back alongside its originals
+    Object.keys(ups).forEach(p => { if (ups[p] && files.some(f => f.id === ups[p].bfArchive)) delete ups[p]; });
+    try { await db.ref().update(ups); toast("Records restored.", "success"); App.log("Archive", "Restored records", plural(files.length, "file")); }
+    catch (e) { toast("Could not restore.", "error"); }
+  };
+
+  db.ref("meta/archives").on("value", s => {
+    const rows = toList(s).sort((a, b) => b.createdAt - a.createdAt);
+    $("register").innerHTML = rows.length ? "<table><thead><tr><th>Archive</th><th>File</th><th>Contents</th><th>By</th></tr></thead><tbody>" +
+      rows.map(r => `<tr><td>${esc(r.label)}${r.restoredAt ? " (restored)" : ""}</td><td>${esc(r.fileName)}</td><td>${esc(r.contents)}</td><td>${esc(r.createdBy)}</td></tr>`).join("") + "</tbody></table>" : '<p class="muted">Nothing archived yet.</p>';
+  });
+})();
+</script>
+</body>
+</html>
